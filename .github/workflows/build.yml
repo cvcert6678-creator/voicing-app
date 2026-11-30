@@ -23,13 +23,18 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.3'
-          cache: false
+          cache: true
 
-      - name: Align Gradle and AGP with Flutter 3.24.3 and build APK
+      - name: Set minSdk 24 and build release APK
         run: |
-          sed -i 's/gradle-9\.[0-9.]*-all\.zip/gradle-8.7-all.zip/g' android/gradle/wrapper/gradle-wrapper.properties
-          sed -i 's/id("com.android.application") version "9\.[0-9.]*"/id("com.android.application") version "8.3.2"/g' android/settings.gradle.kts
-          sed -i 's/id("org.jetbrains.kotlin.android") version "2\.[0-9.]*"/id("org.jetbrains.kotlin.android") version "1.9.24"/g' android/settings.gradle.kts
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/minSdk = [0-9]*/minSdk = 24/g' android/app/build.gradle.kts
+            sed -i 's/minSdkVersion [0-9]*/minSdkVersion = 24/g' android/app/build.gradle.kts
+          fi
+          if [ -f android/app/build.gradle ]; then
+            sed -i 's/minSdkVersion [0-9]*/minSdkVersion 24/g' android/app/build.gradle
+            sed -i 's/minSdk [0-9]*/minSdk 24/g' android/app/build.gradle
+          fi
           flutter pub get
           flutter build apk --release
 
