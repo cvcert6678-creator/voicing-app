@@ -22,18 +22,13 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.4'
+          flutter-version: '3.24.3'
           cache: false
 
-      - name: Get dependencies
-        run: flutter pub get
-
-      - name: Fix groovy-xml classpath and build APK
+      - name: Refresh Android files and build APK
         run: |
-          GRADLE_DIR="/packages/flutter_tools/gradle"
-          if [ -f "/build.gradle.kts" ]; then
-            sed -i 's/dependencies {/dependencies {\n    implementation("org.codehaus.groovy:groovy-xml")/' "/build.gradle.kts"
-          fi
+          flutter pub get
+          flutter create --platforms=android .
           flutter build apk --release
 
       - name: Upload APK artifact
