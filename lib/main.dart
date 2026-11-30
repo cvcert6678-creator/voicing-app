@@ -182,6 +182,10 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  // ---------------------------------------------------------------------------
+  // Data load / save
+  // ---------------------------------------------------------------------------
+
   Future<void> _loadData() async {
     final prefs = await SharedPreferences.getInstance();
     final String? savedData = prefs.getString('saved_assignments_v3');
@@ -192,6 +196,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (savedData != null) {
         final List<dynamic> decodedList = jsonDecode(savedData);
         assignments = decodedList.map((item) {
+          final String? lastNotifiedAt = item['lastNotifiedAt'];
+          // ข้อมูลเก่าที่ยังไม่มี alarmsSent: ถ้าเคยแจ้งไปแล้ว (มี lastNotifiedAt)
+          // ให้ถือว่าแจ้งไปอย่างน้อย 1 ครั้ง เพื่อไม่ให้แจ้งซ้ำโดยไม่ตั้งใจ
+          final int defaultSent = lastNotifiedAt != null ? 1 : 0;
+
           return {
             'id':
                 item['id'] ?? DateTime.now().millisecondsSinceEpoch.toString(),
@@ -201,7 +210,10 @@ class _HomeScreenState extends State<HomeScreen> {
             'dueDateTime': DateTime.parse(item['dueDateTime']),
             'status': item['status'],
             'alarmStopped': item['alarmStopped'] ?? false,
-            'lastNotifiedAt': item['lastNotifiedAt'],
+            'lastNotifiedAt': lastNotifiedAt,
+            'alarmCount': item['alarmCount'] ?? 5,
+            'alarmIntervalMinutes': item['alarmIntervalMinutes'] ?? 5,
+            'alarmsSent': item['alarmsSent'] ?? defaultSent,
           };
         }).toList();
       }
@@ -226,6 +238,9 @@ class _HomeScreenState extends State<HomeScreen> {
         'status': item['status'],
         'alarmStopped': item['alarmStopped'] ?? false,
         'lastNotifiedAt': item['lastNotifiedAt'],
+        'alarmCount': item['alarmCount'] ?? 5,
+        'alarmIntervalMinutes': item['alarmIntervalMinutes'] ?? 5,
+        'alarmsSent': item['alarmsSent'] ?? 0,
       };
     }).toList();
     await prefs.setString('saved_assignments_v3', jsonEncode(encodableList));
@@ -240,6 +255,10 @@ class _HomeScreenState extends State<HomeScreen> {
       'timestamp': DateTime.now().toIso8601String(),
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Notification / TTS init
+  // ---------------------------------------------------------------------------
 
   Future<void> _initNotifications() async {
     const AndroidInitializationSettings androidSettings =
@@ -262,6 +281,10 @@ class _HomeScreenState extends State<HomeScreen> {
     await Future.delayed(const Duration(milliseconds: 300));
     await _flutterTts.speak(text);
   }
+
+  // ---------------------------------------------------------------------------
+  // Thai date helpers
+  // ---------------------------------------------------------------------------
 
   String _buildThaiSpokenDateTime(DateTime dt) {
     const List<String> thaiDays = [
@@ -342,6 +365,19 @@ class _HomeScreenState extends State<HomeScreen> {
     return 'วันที่ ${dt.day} $month, เวลา ${dt.hour} นาฬิกา $minuteText';
   }
 
+  // ---------------------------------------------------------------------------
+  // Alarm logic
+  // ---------------------------------------------------------------------------
+
+  /// กำหนดการนี้ยังต้องแจ้งเตือนอยู่หรือไม่
+  bool _isAlarmActive(Map<String, dynamic> item) {
+    final bool isDone = item['status'] == 'ส่งแล้ว';
+    final bool isStopped = item['alarmStopped'] == true;
+    final int sent = item['alarmsSent'] ?? 0;
+    final int total = item['alarmCount'] ?? 5;
+    return !isDone && !isStopped && sent < total;
+  }
+
   void _startDeadlineChecker() {
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       final now = DateTime.now();
@@ -350,25 +386,30 @@ class _HomeScreenState extends State<HomeScreen> {
       for (int i = 0; i < assignments.length; i++) {
         final item = assignments[i];
         final DateTime due = item['dueDateTime'];
-        final bool isDone = item['status'] == 'ส่งแล้ว';
-        final bool isStopped = item['alarmStopped'] == true;
 
-        if (!isDone &&
-            !isStopped &&
-            (now.isAfter(due) || now.isAtSameMomentAs(due))) {
-          final String? lastNotifiedStr = item['lastNotifiedAt'];
+        if (!_isAlarmActive(item)) continue;
+        if (now.isBefore(due)) continue;
 
-          if (lastNotifiedStr == null) {
+        final int sent = item['alarmsSent'] ?? 0;
+        final int interval = item['alarmIntervalMinutes'] ?? 5;
+
+        if (sent == 0) {
+          // ครั้งแรก: ถึงกำหนดเวลาแล้ว
+          assignments[i]['alarmsSent'] = 1;
+          assignments[i]['lastNotifiedAt'] = now.toIso8601String();
+          needsSave = true;
+          _triggerAlarm(i, isRepeat: false);
+        } else {
+          // ครั้งถัดไป: เช็คว่าถึงช่วงเวลาที่ตั้งไว้หรือยัง
+          final String? lastStr = item['lastNotifiedAt'];
+          if (lastStr == null) continue;
+          final DateTime lastNotified = DateTime.parse(lastStr);
+
+          if (now.difference(lastNotified).inSeconds >= interval * 60) {
+            assignments[i]['alarmsSent'] = sent + 1;
             assignments[i]['lastNotifiedAt'] = now.toIso8601String();
             needsSave = true;
-            _triggerAlarm(i, isRepeat: false);
-          } else {
-            final DateTime lastNotified = DateTime.parse(lastNotifiedStr);
-            if (now.difference(lastNotified).inMinutes >= 5) {
-              assignments[i]['lastNotifiedAt'] = now.toIso8601String();
-              needsSave = true;
-              _triggerAlarm(i, isRepeat: true);
-            }
+            _triggerAlarm(i, isRepeat: true);
           }
         }
       }
@@ -390,12 +431,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final spokenMessage = 'แจ้งเตือนกำหนดการ $title $spokenDateTime';
     final displayMessage = 'แจ้งเตือนกำหนดการ $title $displayDateTime';
 
+    final int sent = assignments[index]['alarmsSent'] ?? 1;
+    final int total = assignments[index]['alarmCount'] ?? 5;
+    final int interval = assignments[index]['alarmIntervalMinutes'] ?? 5;
+
     _addHistoryLog(
       'alarm',
       title,
       isRepeat
-          ? 'แจ้งเตือนซ้ำรอบ 5 นาที ($displayDateTime)'
-          : 'แจ้งเตือนเมื่อถึงกำหนด ($displayDateTime)',
+          ? 'แจ้งเตือนซ้ำครั้งที่ $sent/$total (ห่างกัน $interval นาที, $displayDateTime)'
+          : 'แจ้งเตือนครั้งที่ 1/$total เมื่อถึงกำหนด ($displayDateTime)',
     );
     await _saveData();
     await _speakMessage(spokenMessage);
@@ -412,7 +457,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     await _notificationsPlugin.show(
       index + 100,
-      isRepeat ? 'แจ้งเตือนซ้ำ (ทุก 5 นาที) ⏰' : 'ถึงกำหนดการแล้ว! ⏰',
+      isRepeat ? 'แจ้งเตือนซ้ำ ครั้งที่ $sent/$total ⏰' : 'ถึงกำหนดการแล้ว! ⏰',
       displayMessage,
       platformDetails,
     );
@@ -457,7 +502,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await _flutterTts.stop();
     setState(() {
       assignments[index]['alarmStopped'] = true;
-      _addHistoryLog('stop', title, 'กดหยุดการแจ้งเตือนซ้ำทุก 5 นาที');
+      _addHistoryLog('stop', title, 'กดหยุดการแจ้งเตือนซ้ำ');
     });
     await _saveData();
 
@@ -521,6 +566,10 @@ class _HomeScreenState extends State<HomeScreen> {
     await _saveData();
   }
 
+  // ---------------------------------------------------------------------------
+  // Formatting helpers
+  // ---------------------------------------------------------------------------
+
   String _formatDateTime(DateTime dt) {
     final day = dt.day.toString().padLeft(2, '0');
     final month = dt.month.toString().padLeft(2, '0');
@@ -530,15 +579,30 @@ class _HomeScreenState extends State<HomeScreen> {
     return '$day/$month/$year • $hour:$minute น.';
   }
 
-  String _getCountdownText(DateTime due, bool isDone, bool isAlarming) {
+  String _getCountdownText(
+      Map<String, dynamic> item, bool isDone, bool isAlarming) {
     if (isDone) return 'ดำเนินการเสร็จสิ้น';
-    if (isAlarming) return 'กำลังแจ้งเตือนทุก 5 นาที...';
+
+    final DateTime due = item['dueDateTime'];
+    final int sent = item['alarmsSent'] ?? 0;
+    final int total = item['alarmCount'] ?? 5;
+    final int interval = item['alarmIntervalMinutes'] ?? 5;
+
+    if (isAlarming) {
+      return 'กำลังแจ้งเตือน $sent/$total ครั้ง (ทุก $interval นาที)';
+    }
+    if (sent >= total && due.isBefore(DateTime.now())) {
+      return 'แจ้งเตือนครบ $total ครั้งแล้ว';
+    }
+
     final diff = due.difference(DateTime.now());
-    if (diff.isNegative) return 'ถึงกำหนดแล้ว (หยุดเตือนชั่วคราว)';
-    if (diff.inDays > 0)
+    if (diff.isNegative) return 'ถึงกำหนดแล้ว';
+    if (diff.inDays > 0) {
       return 'เหลือเวลาอีก ${diff.inDays} วัน ${diff.inHours % 24} ชม.';
-    if (diff.inHours > 0)
+    }
+    if (diff.inHours > 0) {
       return 'เหลือเวลาอีก ${diff.inHours} ชม. ${diff.inMinutes % 60} นาที';
+    }
     if (diff.inMinutes > 0) return 'เหลือเวลาอีก ${diff.inMinutes} นาที';
     return 'ถึงกำหนดในไม่กี่วินาที!';
   }
@@ -553,6 +617,10 @@ class _HomeScreenState extends State<HomeScreen> {
         return const Color(0xFF0F3D5E);
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // History modal
+  // ---------------------------------------------------------------------------
 
   void _showHistoryModal() {
     showModalBottomSheet(
@@ -742,6 +810,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Add / Edit dialog
+  // ---------------------------------------------------------------------------
+
   void _showAssignmentDialog({Map<String, dynamic>? existingItem}) {
     final isEditing = existingItem != null;
     _titleController.text = isEditing ? existingItem['title'] : '';
@@ -753,6 +825,9 @@ class _HomeScreenState extends State<HomeScreen> {
         ? TimeOfDay.fromDateTime(existingItem['dueDateTime'])
         : TimeOfDay.fromDateTime(
             DateTime.now().add(const Duration(minutes: 1)));
+    int selectedAlarmCount = isEditing ? (existingItem['alarmCount'] ?? 5) : 5;
+    int selectedInterval =
+        isEditing ? (existingItem['alarmIntervalMinutes'] ?? 5) : 5;
 
     showDialog(
       context: context,
@@ -842,8 +917,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             DateTime.now().subtract(const Duration(days: 1)),
                         lastDate: DateTime(2035),
                       );
-                      if (pickedDate != null)
+                      if (pickedDate != null) {
                         setDialogState(() => selectedDate = pickedDate);
+                      }
                     },
                     child: const Text('เปลี่ยนวัน'),
                   ),
@@ -864,11 +940,54 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPressed: () async {
                       final pickedTime = await showTimePicker(
                           context: context, initialTime: selectedTime);
-                      if (pickedTime != null)
+                      if (pickedTime != null) {
                         setDialogState(() => selectedTime = pickedTime);
+                      }
                     },
                     child: const Text('เปลี่ยนเวลา'),
                   ),
+                ),
+                const Divider(height: 24),
+                const Text('ตั้งค่าการแจ้งเตือนซ้ำ:',
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: selectedAlarmCount,
+                        decoration: InputDecoration(
+                          labelText: 'จำนวนครั้ง',
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                        items: List.generate(20, (i) => i + 1)
+                            .map((n) => DropdownMenuItem(
+                                value: n, child: Text('$n ครั้ง')))
+                            .toList(),
+                        onChanged: (v) =>
+                            setDialogState(() => selectedAlarmCount = v!),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: selectedInterval,
+                        decoration: InputDecoration(
+                          labelText: 'ห่างกันทุก',
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                        items: List.generate(60, (i) => i + 1)
+                            .map((m) => DropdownMenuItem(
+                                value: m, child: Text('$m นาที')))
+                            .toList(),
+                        onChanged: (v) =>
+                            setDialogState(() => selectedInterval = v!),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -903,20 +1022,29 @@ class _HomeScreenState extends State<HomeScreen> {
                       final idx = assignments
                           .indexWhere((e) => e['id'] == existingItem['id']);
                       if (idx != -1) {
+                        final bool isFuture =
+                            combinedDateTime.isAfter(DateTime.now());
                         assignments[idx] = {
                           ...assignments[idx],
                           'title': titleText,
                           'description': _descController.text,
                           'priority': selectedPriority,
                           'dueDateTime': combinedDateTime,
+                          'alarmCount': selectedAlarmCount,
+                          'alarmIntervalMinutes': selectedInterval,
                           'alarmStopped': false,
-                          'lastNotifiedAt':
-                              combinedDateTime.isAfter(DateTime.now())
-                                  ? null
-                                  : assignments[idx]['lastNotifiedAt'],
+                          'alarmsSent': isFuture
+                              ? 0
+                              : (assignments[idx]['alarmsSent'] ?? 0),
+                          'lastNotifiedAt': isFuture
+                              ? null
+                              : assignments[idx]['lastNotifiedAt'],
                         };
-                        _addHistoryLog('edit', titleText,
-                            'อัปเดตกำหนดการเป็น ${_formatDateTime(combinedDateTime)}');
+                        _addHistoryLog(
+                            'edit',
+                            titleText,
+                            'อัปเดตกำหนดการเป็น ${_formatDateTime(combinedDateTime)} '
+                                'แจ้งเตือน $selectedAlarmCount ครั้ง ห่างกัน $selectedInterval นาที');
                       }
                     } else {
                       assignments.add({
@@ -926,11 +1054,17 @@ class _HomeScreenState extends State<HomeScreen> {
                         'priority': selectedPriority,
                         'dueDateTime': combinedDateTime,
                         'status': 'รอดำเนินการ',
+                        'alarmCount': selectedAlarmCount,
+                        'alarmIntervalMinutes': selectedInterval,
+                        'alarmsSent': 0,
                         'alarmStopped': false,
                         'lastNotifiedAt': null,
                       });
-                      _addHistoryLog('create', titleText,
-                          'ตั้งกำหนดการวันที่ ${_formatDateTime(combinedDateTime)}');
+                      _addHistoryLog(
+                          'create',
+                          titleText,
+                          'ตั้งกำหนดการวันที่ ${_formatDateTime(combinedDateTime)} '
+                              'แจ้งเตือน $selectedAlarmCount ครั้ง ห่างกัน $selectedInterval นาที');
                     }
                   });
                   await _saveData();
@@ -945,6 +1079,10 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // UI helpers
+  // ---------------------------------------------------------------------------
 
   Widget _buildStatCard(String label, int count, IconData icon, Color color) {
     return Expanded(
@@ -972,6 +1110,10 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // Build
+  // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -1226,11 +1368,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     itemBuilder: (context, index) {
                       final item = filteredList[index];
                       final isDone = item['status'] == 'ส่งแล้ว';
-                      final isStopped = item['alarmStopped'] == true;
                       final DateTime due = item['dueDateTime'];
                       final isDuePassed = DateTime.now().isAfter(due) ||
                           DateTime.now().isAtSameMomentAs(due);
-                      final isAlarming = !isDone && !isStopped && isDuePassed;
+                      final isAlarming = _isAlarmActive(item) && isDuePassed;
                       final priorityColor = _getPriorityColor(item['priority']);
                       return Container(
                         margin: const EdgeInsets.only(bottom: 12),
@@ -1301,7 +1442,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                       Expanded(
                                         child: Text(
                                           _getCountdownText(
-                                              due, isDone, isAlarming),
+                                              item, isDone, isAlarming),
                                           style: TextStyle(
                                             fontSize: 12,
                                             fontWeight: FontWeight.w600,
@@ -1361,16 +1502,29 @@ class _HomeScreenState extends State<HomeScreen> {
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
                                     children: [
-                                      Row(
+                                      Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
                                         children: [
-                                          const Icon(Icons.event_available,
-                                              size: 16, color: Colors.grey),
-                                          const SizedBox(width: 6),
-                                          Text(_formatDateTime(due),
-                                              style: const TextStyle(
-                                                  fontSize: 13,
-                                                  color: Colors.black54,
-                                                  fontWeight: FontWeight.w500)),
+                                          Row(
+                                            children: [
+                                              const Icon(Icons.event_available,
+                                                  size: 16, color: Colors.grey),
+                                              const SizedBox(width: 6),
+                                              Text(_formatDateTime(due),
+                                                  style: const TextStyle(
+                                                      fontSize: 13,
+                                                      color: Colors.black54,
+                                                      fontWeight:
+                                                          FontWeight.w500)),
+                                            ],
+                                          ),
+                                          Text(
+                                            'แจ้งเตือน ${item['alarmCount'] ?? 5} ครั้ง ทุก ${item['alarmIntervalMinutes'] ?? 5} นาที',
+                                            style: const TextStyle(
+                                                fontSize: 11,
+                                                color: Colors.grey),
+                                          ),
                                         ],
                                       ),
                                       Row(
