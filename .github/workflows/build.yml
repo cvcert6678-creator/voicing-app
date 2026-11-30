@@ -22,11 +22,14 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.32.5'
-          cache: true
+          flutter-version: '3.24.3'
+          cache: false
 
-      - name: Build release APK
+      - name: Align Gradle and AGP with Flutter 3.24.3 and build APK
         run: |
+          sed -i 's/gradle-9\.[0-9.]*-all\.zip/gradle-8.7-all.zip/g' android/gradle/wrapper/gradle-wrapper.properties
+          sed -i 's/id("com.android.application") version "9\.[0-9.]*"/id("com.android.application") version "8.3.2"/g' android/settings.gradle.kts
+          sed -i 's/id("org.jetbrains.kotlin.android") version "2\.[0-9.]*"/id("org.jetbrains.kotlin.android") version "1.9.24"/g' android/settings.gradle.kts
           flutter pub get
           flutter build apk --release
 
