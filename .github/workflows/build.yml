@@ -25,10 +25,9 @@ jobs:
           flutter-version: '3.24.3'
           cache: false
 
-      - name: Refresh Android files and build APK
+      - name: Get dependencies and build APK
         run: |
           flutter pub get
-          flutter create --platforms=android .
           flutter build apk --release
 
       - name: Upload APK artifact
